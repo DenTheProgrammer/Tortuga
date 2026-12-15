@@ -464,11 +464,14 @@ impl Engine {
         let make_opts = |port: u16, ipv4_only: bool| SessionOptions {
             dht: s.dht.then(|| DhtSessionConfig {
                 bootstrap_addrs: bootstrap.clone(),
+                // Keep the routing table, but let the OS choose the DHT socket.
+                // A cached UDP port can become reserved between launches, and
+                // retrying the separate torrent listener cannot free it.
+                port: Some(0),
                 persistence: Some(DhtPersistenceConfig {
                     config_filename: Some(self.data_dir.join("dht.json")),
                     ..Default::default()
                 }),
-                ..Default::default()
             }),
             fastresume: true,
             persistence: Some(SessionPersistenceConfig::Json {
