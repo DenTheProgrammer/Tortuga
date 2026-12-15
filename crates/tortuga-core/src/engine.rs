@@ -186,7 +186,6 @@ pub struct SessionInfo {
     pub listen_port: Option<u16>,
     pub download_limit: u32,
     pub upload_limit: u32,
-    pub alt_speed_active: bool,
     pub scheduler_slot: ScheduleSlot,
     pub network: NetStatus,
     pub categories: Vec<String>,
@@ -686,31 +685,11 @@ impl Engine {
         Ok(new)
     }
 
-    pub fn set_alt_speed(&self, enabled: bool) -> anyhow::Result<()> {
-        {
-            let mut s = self.settings.write();
-            s.alt_speed_enabled = enabled;
-            s.save(&self.settings_path)?;
-        }
-        self.apply_limits();
-        Ok(())
-    }
-
-    fn alt_active(&self) -> bool {
-        self.settings.read().alt_speed_enabled || *self.scheduler_slot.lock() == ScheduleSlot::Alt
-    }
-
-    fn effective_limits(&self) -> (u32, u32) {
-        let s = self.settings.read();
-        if s.alt_speed_enabled || *self.scheduler_slot.lock() == ScheduleSlot::Alt {
-            (s.alt_download_limit, s.alt_upload_limit)
-        } else {
-            (s.download_limit, s.upload_limit)
-        }
-    }
-
     fn apply_limits(&self) {
-        let (down, up) = self.effective_limits();
+        let (down, up) = {
+            let settings = self.settings.read();
+            (settings.download_limit, settings.upload_limit)
+        };
         if let Some(s) = self.session.read().as_ref() {
             s.ratelimits
                 .set_download_bps(NonZeroU32::new(down.saturating_mul(1024)));
@@ -731,15 +710,7 @@ impl Engine {
         } else {
             ScheduleSlot::Normal
         };
-        let changed = {
-            let mut g = self.scheduler_slot.lock();
-            let changed = *g != slot;
-            *g = slot;
-            changed
-        };
-        if changed {
-            self.apply_limits();
-        }
+        *self.scheduler_slot.lock() = slot;
         self.set_global_pause(|g| g.scheduler = slot == ScheduleSlot::Off);
     }
 
@@ -1301,7 +1272,6 @@ impl Engine {
         }));
         torrents.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(a.name.cmp(&b.name)));
         let settings = self.settings();
-        let (down_limit, up_limit) = self.effective_limits();
         let session = self.session.read().clone();
         let (down_speed, up_speed) = self
             .speed_history
@@ -1323,9 +1293,8 @@ impl Engine {
                     })
                     .unwrap_or(0),
                 listen_port: session.as_ref().and_then(|s| s.announce_port()),
-                download_limit: down_limit,
-                upload_limit: up_limit,
-                alt_speed_active: self.alt_active(),
+                download_limit: settings.download_limit,
+                upload_limit: settings.upload_limit,
                 scheduler_slot: *self.scheduler_slot.lock(),
                 network: self.net_status.read().clone(),
                 categories: self.meta.categories(),

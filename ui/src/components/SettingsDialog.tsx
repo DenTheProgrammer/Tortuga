@@ -1,6 +1,6 @@
 import { ReactNode, useEffect, useState } from "react";
 import { FolderOpen } from "lucide-react";
-import { api, NetInterface, NetworkMode, ScheduleSlot, Settings } from "../api";
+import { api, NetInterface, NetworkMode, Settings } from "../api";
 import { useT } from "../i18n";
 import {
   defaultHandlerStatus,
@@ -256,10 +256,9 @@ function NumField({ label, value, onChange }: { label: ReactNode; value: number;
 function Speed({ s, set }: P) {
   const { t } = useT();
   const days = t("days").split(",");
-  const cycle: Record<ScheduleSlot, ScheduleSlot> = { normal: "alt", alt: "off", off: "normal" };
   const toggle = (d: number, h: number) => {
     const grid = s.scheduler.grid.map((row) => [...row]);
-    grid[d][h] = cycle[grid[d][h]];
+    grid[d][h] = grid[d][h] === "normal" ? "off" : "normal";
     set("scheduler", { ...s.scheduler, grid });
   };
   return (
@@ -267,13 +266,6 @@ function Speed({ s, set }: P) {
       <div className="grid2">
         <NumField label={t("limitDown")} value={s.download_limit} onChange={(v) => set("download_limit", v)} />
         <NumField label={t("limitUp")} value={s.upload_limit} onChange={(v) => set("upload_limit", v)} />
-      </div>
-      <div className="side-title" style={{ padding: "4px 0 0" }}>
-        {t("altLimits")}
-      </div>
-      <div className="grid2">
-        <NumField label={t("limitDown")} value={s.alt_download_limit} onChange={(v) => set("alt_download_limit", v)} />
-        <NumField label={t("limitUp")} value={s.alt_upload_limit} onChange={(v) => set("alt_upload_limit", v)} />
       </div>
       <div className="hint">{t("zeroUnlimited")}</div>
       <Check checked={s.scheduler.enabled} onChange={(v) => set("scheduler", { ...s.scheduler, enabled: v })}>
@@ -306,10 +298,6 @@ function Speed({ s, set }: P) {
             <span>
               <i style={{ background: "var(--bar-bg)" }} />
               {t("slot_normal")}
-            </span>
-            <span>
-              <i style={{ background: "var(--accent)" }} />
-              {t("slot_alt")}
             </span>
             <span>
               <i style={{ background: "var(--red)" }} />

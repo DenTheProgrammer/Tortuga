@@ -348,13 +348,13 @@ async fn settings_change_mid_download() {
         TorrentState::Seeding | TorrentState::Completed
     ));
 
-    // Turtle mode limits apply immediately.
-    b.set_alt_speed(true).unwrap();
+    // Ordinary speed limits apply immediately.
+    let mut settings = b.settings();
+    settings.download_limit = 800;
+    settings.upload_limit = 200;
+    b.update_settings(settings).await.unwrap();
     let st = b.state().session;
-    assert!(st.alt_speed_active);
-    assert_eq!(st.download_limit, b.settings().alt_download_limit);
-    b.set_alt_speed(false).unwrap();
-    assert!(!b.state().session.alt_speed_active);
+    assert_eq!((st.download_limit, st.upload_limit), (800, 200));
 
     b.shutdown().await;
     a.shutdown().await;
@@ -658,8 +658,35 @@ async fn create_torrents() {
     a.shutdown().await;
 }
 
-/// The weekly scheduler: "off" hours pause everything, "turtle" hours apply
-/// the alternative limits, and both undo cleanly.
+#[test]
+fn legacy_schedule_keeps_active_hours_and_regular_limits() {
+    use tortuga_core::settings::{ScheduleSlot, Settings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut old = serde_json::to_value(Settings::default()).unwrap();
+    old["download_limit"] = 900.into();
+    old["upload_limit"] = 300.into();
+    old["alt_speed_enabled"] = true.into();
+    old["alt_download_limit"] = 20.into();
+    old["alt_upload_limit"] = 10.into();
+    old["scheduler"]["enabled"] = true.into();
+    old["scheduler"]["grid"][0][0] = "alt".into();
+    old["scheduler"]["grid"][0][1] = "off".into();
+    std::fs::write(&path, old.to_string()).unwrap();
+
+    let s = Settings::load(&path);
+    assert_eq!((s.download_limit, s.upload_limit), (900, 300));
+    assert!(s.scheduler.enabled);
+    assert_eq!(s.scheduler.slot(0, 0), ScheduleSlot::Normal);
+    assert_eq!(s.scheduler.slot(0, 1), ScheduleSlot::Off);
+    let saved = serde_json::to_value(s).unwrap();
+    assert_eq!(saved["scheduler"]["grid"][0][0], "normal");
+    let fields = saved.as_object().unwrap();
+    assert!(fields.keys().all(|k| !k.starts_with("alt_")));
+}
+
+/// The weekly scheduler pauses transfers during off hours and resumes them afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scheduler_slots() {
     use tortuga_core::settings::ScheduleSlot;
@@ -687,14 +714,14 @@ async fn scheduler_slots() {
     .await;
     assert!(!t.user_paused, "scheduler must not look like a user pause");
 
-    a.update_settings(set_all(ScheduleSlot::Alt, true))
+    a.update_settings(set_all(ScheduleSlot::Normal, true))
         .await
         .unwrap();
     wait(&a, &id, 10, "running again", |t| {
         t.state == TorrentState::Seeding
     })
     .await;
-    assert!(a.state().session.alt_speed_active);
+    assert_eq!(a.state().session.scheduler_slot, ScheduleSlot::Normal);
 
     a.update_settings(set_all(ScheduleSlot::Off, false))
         .await
@@ -703,7 +730,7 @@ async fn scheduler_slots() {
         t.state == TorrentState::Seeding
     })
     .await;
-    assert!(!a.state().session.alt_speed_active);
+    assert_eq!(a.state().session.scheduler_slot, ScheduleSlot::Normal);
 
     a.shutdown().await;
 }

@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 use crate::net::NetworkMode;
 pub use librqbit::EncryptionMode;
 
-/// What the speed scheduler does in a given hour.
+/// Whether transfers are allowed during a given hour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleSlot {
     /// Regular limits.
     #[default]
+    // Older schedules used "alt" for an active hour with different limits.
+    #[serde(alias = "alt")]
     Normal,
-    /// Alternative ("turtle") limits.
-    Alt,
     /// All torrents paused.
     Off,
 }
@@ -103,9 +103,6 @@ pub struct Settings {
     // Speed, KiB/s, 0 = unlimited
     pub download_limit: u32,
     pub upload_limit: u32,
-    pub alt_download_limit: u32,
-    pub alt_upload_limit: u32,
-    pub alt_speed_enabled: bool,
     pub scheduler: SchedulerSettings,
 }
 
@@ -140,9 +137,6 @@ impl Default for Settings {
             network: NetworkSettings::default(),
             download_limit: 0,
             upload_limit: 0,
-            alt_download_limit: 512,
-            alt_upload_limit: 128,
-            alt_speed_enabled: false,
             scheduler: SchedulerSettings::default(),
         }
     }

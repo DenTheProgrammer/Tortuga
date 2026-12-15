@@ -27,7 +27,6 @@ import {
   Sun,
   Tag,
   Trash2,
-  Turtle,
   Upload,
   Layers,
 } from "lucide-react";
@@ -555,13 +554,6 @@ export default function App() {
             <Search />
             <input className="input" placeholder={t("search")} value={search} onChange={(e) => setSearch(e.target.value)} />
           </div>
-          <button
-            className={`icon-btn ${settings.alt_speed_enabled ? "on" : ""}`}
-            title={t("altSpeed")}
-            onClick={() => api.altSpeed(!settings.alt_speed_enabled).then(() => setSettings({ ...settings, alt_speed_enabled: !settings.alt_speed_enabled })).catch(err)}
-          >
-            <Turtle />
-          </button>
           <button className="icon-btn" title={t("theme")} onClick={() => saveSettings({ theme: isDark ? "light" : "dark" })}>
             {isDark ? <Sun /> : <Moon />}
           </button>
@@ -661,11 +653,6 @@ export default function App() {
             {fmt.speed(session?.up_speed ?? 0, lang) || "0"}
             {!!session?.upload_limit && <span className="faint">/ {fmt.speed(session.upload_limit * 1024, lang)}</span>}
           </span>
-          {session?.alt_speed_active && (
-            <span className="item" style={{ color: "var(--accent)" }}>
-              <Turtle /> {t("slot_alt")}
-            </span>
-          )}
           <div className="spacer" />
           {net && (
             <span

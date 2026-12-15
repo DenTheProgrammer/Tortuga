@@ -1,7 +1,7 @@
 //! Tortuga torrent engine.
 //!
 //! Wraps a (patched) librqbit session with everything a desktop client needs:
-//! file priorities, persistence of client-side state, speed scheduler, RSS,
+//! file priorities, persistence of client-side state, scheduled pauses, RSS,
 //! VPN-aware network routing, and a local HTTP API with streaming.
 
 pub mod create;

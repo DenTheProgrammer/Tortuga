@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, WindowEvent,
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_notification::NotificationExt;
@@ -170,14 +170,6 @@ fn setup_tray(app: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
-    let turtle = CheckMenuItem::with_id(
-        app,
-        "turtle",
-        tr(&lang, "Режим черепахи", "Turtle mode"),
-        true,
-        engine.settings().alt_speed_enabled,
-        None::<&str>,
-    )?;
     let quit = MenuItem::with_id(app, "quit", tr(&lang, "Выход", "Quit"), true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -186,14 +178,12 @@ fn setup_tray(app: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
             &PredefinedMenuItem::separator(app)?,
             &resume,
             &pause,
-            &turtle,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
     )?;
 
     let e = engine.clone();
-    let turtle_item = turtle.clone();
     let tray = TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().expect("app icon"))
         .tooltip("Tortuga")
@@ -216,11 +206,6 @@ fn setup_tray(app: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
                         let _ = e.pause_all().await;
                     });
                 }
-                "turtle" => {
-                    let on = !e.settings().alt_speed_enabled;
-                    let _ = e.set_alt_speed(on);
-                    let _ = turtle_item.set_checked(on);
-                }
                 "quit" => crate::quit(app),
                 _ => {}
             }
@@ -237,7 +222,7 @@ fn setup_tray(app: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
         })
         .build(app)?;
 
-    // Keep tooltip and the turtle checkbox in sync.
+    // Refresh the tray tooltip with the current transfer speeds.
     let e = engine.clone();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -259,7 +244,6 @@ fn setup_tray(app: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
                 tr(&e.settings().language, "Активных", "Active"),
             );
             let _ = tray.set_tooltip(Some(tip));
-            let _ = turtle.set_checked(e.settings().alt_speed_enabled);
         }
     });
     Ok(())

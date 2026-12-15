@@ -39,7 +39,7 @@ export interface TorrentSummary {
 
 export type Route = "system" | "direct" | "vpn" | "blocked";
 export type NetworkMode = "auto" | "system" | "direct" | "vpn_only";
-export type ScheduleSlot = "normal" | "alt" | "off";
+export type ScheduleSlot = "normal" | "off";
 
 export interface NetStatus {
   mode: NetworkMode;
@@ -57,7 +57,6 @@ export interface SessionInfo {
   listen_port: number | null;
   download_limit: number;
   upload_limit: number;
-  alt_speed_active: boolean;
   scheduler_slot: ScheduleSlot;
   network: NetStatus;
   categories: string[];
@@ -156,9 +155,6 @@ export interface Settings {
   };
   download_limit: number;
   upload_limit: number;
-  alt_download_limit: number;
-  alt_upload_limit: number;
-  alt_speed_enabled: boolean;
   scheduler: { enabled: boolean; grid: ScheduleSlot[][] };
 }
 
@@ -265,7 +261,6 @@ export const api = {
   speed: () => req<[number, number, number][]>("GET", "/api/speed"),
   settings: () => req<Settings>("GET", "/api/settings"),
   saveSettings: (s: Settings) => req<Settings>("PUT", "/api/settings", s),
-  altSpeed: (enabled: boolean) => req("POST", "/api/alt-speed", { enabled }),
   resolve: (r: AddRequest) => req<ResolveResponse>("POST", "/api/resolve", r),
   add: (r: AddRequest) => req<{ id: string; already_added: boolean }>("POST", "/api/torrents", r),
   details: (id: string) => req<TorrentDetails>("GET", `/api/torrents/${enc(id)}`),

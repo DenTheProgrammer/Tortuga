@@ -15,8 +15,7 @@ A lightweight desktop torrent client for Windows, built with Tauri and Rust
 - **VPN bypass.** Torrent traffic can go around a VPN (split tunnel). In Auto mode it starts like the
   system and bypasses the VPN only when the VPN blocks or throttles P2P.
 - **Other features:**
-  - RSS auto-download, creating .torrent files, a speed scheduler and turtle mode, tray and
-    notifications;
+  - RSS auto-download, creating .torrent files, scheduled pauses, tray and notifications;
   - fast resume after restart;
   - handling of files deleted manually;
   - dark and light themes;

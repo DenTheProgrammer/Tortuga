@@ -102,19 +102,6 @@ async fn h_put_settings(
     Ok(Json(e.update_settings(s).await?))
 }
 
-#[derive(Deserialize)]
-struct AltSpeed {
-    enabled: bool,
-}
-
-async fn h_alt_speed(
-    State(e): State<AppState>,
-    Json(b): Json<AltSpeed>,
-) -> ApiResult<impl IntoResponse> {
-    e.set_alt_speed(b.enabled)?;
-    Ok(ok())
-}
-
 async fn h_resolve(
     State(e): State<AppState>,
     Json(req): Json<AddRequest>,
@@ -469,7 +456,6 @@ pub fn router(engine: Arc<Engine>, ui_dir: Option<PathBuf>) -> Router {
         .route("/api/state", get(h_state))
         .route("/api/speed", get(h_speed))
         .route("/api/settings", get(h_get_settings).put(h_put_settings))
-        .route("/api/alt-speed", post(h_alt_speed))
         .route("/api/resolve", post(h_resolve))
         .route("/api/torrents", post(h_add))
         .route("/api/torrents/pause-all", post(h_pause_all))
