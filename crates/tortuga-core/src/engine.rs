@@ -2007,6 +2007,15 @@ impl Engine {
     }
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Health {
+    pub downloading: u32,
+    pub down_bps: u64,
+    pub live_peers: u32,
+    pub seen_peers: u32,
+    pub dht_nodes: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::looks_like_series;
@@ -2029,13 +2038,4 @@ mod tests {
             ("game.iso", gb)
         ]));
     }
-}
-
-#[derive(Default, Debug, Clone, Copy)]
-pub(crate) struct Health {
-    pub downloading: u32,
-    pub down_bps: u64,
-    pub live_peers: u32,
-    pub seen_peers: u32,
-    pub dht_nodes: usize,
 }
