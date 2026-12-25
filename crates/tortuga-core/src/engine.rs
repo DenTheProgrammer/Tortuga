@@ -256,6 +256,7 @@ pub struct Engine {
     pub data_dir: PathBuf,
     settings_path: PathBuf,
     settings: RwLock<Settings>,
+    loopback_listeners: bool,
     pub(crate) meta: MetaStore,
     session: RwLock<Option<Arc<Session>>>,
     restart_lock: tokio::sync::Mutex<()>,
@@ -374,6 +375,23 @@ impl Engine {
         data_dir: PathBuf,
         token: Option<String>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::init(data_dir, token, false).await
+    }
+
+    /// Local diagnostics and loopback peer tests should not listen on LAN
+    /// interfaces. Outbound connections (e.g. HTTP tracker tests) still work.
+    pub async fn new_with_loopback_listeners(
+        data_dir: PathBuf,
+        token: Option<String>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::init(data_dir, token, true).await
+    }
+
+    async fn init(
+        data_dir: PathBuf,
+        token: Option<String>,
+        loopback_listeners: bool,
+    ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
         let settings_path = data_dir.join("settings.json");
         let settings = Settings::load(&settings_path);
@@ -383,6 +401,7 @@ impl Engine {
             meta: MetaStore::load(data_dir.join("torrents.json")),
             data_dir,
             settings_path,
+            loopback_listeners,
             net_status: RwLock::new(NetStatus {
                 mode: settings.network.mode,
                 route: Route::System,
@@ -455,13 +474,14 @@ impl Engine {
 
         // Resolved with a DNS-over-HTTPS fallback: filtering DNS (AdGuard etc.)
         // often blocks these names, leaving DHT with no way in.
-        let bootstrap = if s.dht {
+        let enable_dht = s.dht && !self.loopback_listeners;
+        let bootstrap = if enable_dht {
             Some(crate::dns::dht_bootstrap_addrs().await)
         } else {
             None
         };
         let make_opts = |port: u16, ipv4_only: bool| SessionOptions {
-            dht: s.dht.then(|| DhtSessionConfig {
+            dht: enable_dht.then(|| DhtSessionConfig {
                 bootstrap_addrs: bootstrap.clone(),
                 // Keep the routing table, but let the OS choose the DHT socket.
                 // A cached UDP port can become reserved between launches, and
@@ -482,13 +502,15 @@ impl Engine {
                 } else {
                     ListenerMode::TcpOnly
                 },
-                listen_addr: if ipv4_only {
+                listen_addr: if self.loopback_listeners {
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+                } else if ipv4_only {
                     SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))
                 } else {
                     SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))
                 },
                 ipv4_only,
-                enable_upnp_port_forwarding: s.upnp,
+                enable_upnp_port_forwarding: s.upnp && !self.loopback_listeners,
                 ..Default::default()
             }),
             connect: Some(ConnectionOptions {
@@ -498,7 +520,7 @@ impl Engine {
             }),
             ratelimits: LimitsConfig::default(),
             peer_limit: Some(s.peer_limit.max(1) as usize),
-            disable_local_service_discovery: !s.lsd,
+            disable_local_service_discovery: !s.lsd || self.loopback_listeners,
             bind_device_name: binding.device.clone(),
             bind_local_ip: binding.local_ip,
             dns_resolver: Some(crate::dns::reqwest_resolver()),
@@ -508,7 +530,7 @@ impl Engine {
         };
 
         // Some systems have IPv6 disabled entirely; fall back to IPv4.
-        let ipv4_only = !ipv6_available();
+        let ipv4_only = self.loopback_listeners || !ipv6_available();
 
         // The previous session may still hold the port for a moment after a restart.
         let mut last_err = None;
@@ -1290,7 +1312,11 @@ impl Engine {
                         st.routing_table_size + st.routing_table_size_v6
                     })
                     .unwrap_or(0),
-                listen_port: session.as_ref().and_then(|s| s.announce_port()),
+                // A loopback listener has a port but doesn't announce it.
+                listen_port: session
+                    .as_ref()
+                    .and_then(|s| s.listen_addr())
+                    .map(|a| a.port()),
                 download_limit: settings.download_limit,
                 upload_limit: settings.upload_limit,
                 scheduler_slot: *self.scheduler_slot.lock(),

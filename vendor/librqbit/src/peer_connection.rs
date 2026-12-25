@@ -1,6 +1,9 @@
 use std::{
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -63,6 +66,8 @@ pub trait PeerConnectionHandler {
 #[derive(Debug)]
 pub enum WriterRequest {
     Message(Message<'static>),
+    // The next block is waiting for local quota, not a silent remote.
+    RateLimitKeepAlive,
     UtMetadata(UtMetadata<ByteBufOwned>),
     UtPex(UtPex<ByteBufOwned>),
     ReadChunkRequest(ChunkInfo),
@@ -362,6 +367,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .await?;
         }
 
+        let pacing = AtomicBool::new(false);
+        let pacing = &pacing;
         let writer = async move {
             let keep_alive_interval = self
                 .options
@@ -439,6 +446,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 };
 
                 let len = match req {
+                    WriterRequest::RateLimitKeepAlive => {
+                        pacing.store(true, Ordering::Relaxed);
+                        Message::KeepAlive.serialize(&mut *write_buf, ext_msg_ids)?
+                    }
                     WriterRequest::Message(msg @ (Message::Request(_) | Message::Cancel(_))) => {
                         // Fill a window with one write per burst instead of a
                         // separate yield and socket write per 17-byte message.
@@ -544,8 +555,26 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         };
 
         let reader = async move {
+            let mut idle = Duration::ZERO;
             loop {
-                let message = read_buf.read_message(&mut read, rwtimeout).await?;
+                let message = match read_buf.read_message(&mut read, rwtimeout).await {
+                    // At 1 KiB/s the next 16 KiB request takes longer than
+                    // the default read timeout. Extend only during an actual
+                    // local wait, without overriding an explicit deadline.
+                    Err(Error::Timeout(_))
+                        if self.options.read_write_timeout.is_none()
+                            && pacing.swap(false, Ordering::Relaxed)
+                            && idle + rwtimeout < Duration::from_secs(120) =>
+                    {
+                        idle += rwtimeout;
+                        continue;
+                    }
+                    other => other?,
+                };
+                idle = Duration::ZERO;
+                if pacing.load(Ordering::Relaxed) {
+                    pacing.store(false, Ordering::Relaxed);
+                }
                 trace!("received: {:?}", &message);
 
                 tokio::task::yield_now().await;

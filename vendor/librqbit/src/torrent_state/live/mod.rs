@@ -122,6 +122,24 @@ fn make_piece_bitfield(lengths: &Lengths) -> BF {
     BF::from_boxed_slice(vec![0; lengths.piece_bitfield_bytes()].into_boxed_slice())
 }
 
+/// A rate limit may delay one block beyond the normal peer read timeout.
+/// Keep both ends alive while waiting, without restarting the quota timer.
+async fn wait_for_quota(
+    tx: &PeerTx,
+    quota: impl std::future::Future<Output = crate::Result<()>>,
+) -> crate::Result<()> {
+    tokio::pin!(quota);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), &mut quota).await {
+            Ok(result) => return result,
+            Err(_) if tx.send(WriterRequest::RateLimitKeepAlive).is_err() => {
+                return Ok(());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 pub(crate) struct TorrentStateLocked {
     // Coordinates piece state: what chunks we have, need, and what pieces are in-flight.
     // If this is None, the torrent was paused, and this live state is useless, and needs to be dropped.
@@ -435,22 +453,19 @@ impl TorrentStateLive {
         )>,
     ) -> crate::Result<()> {
         while let Some((tx, ci)) = rx.recv().await {
-            tokio::select! {
-                _ = tx.closed() => {
-                    continue;
-                }
-                res = self.ratelimits.prepare_for_upload(NonZeroU32::new(ci.size).unwrap()) => {
-                    res?;
-                }
-            };
-            if let Some(session) = self.shared.session.upgrade() {
+            let size = NonZeroU32::new(ci.size).unwrap();
+            if self.ratelimits.get_upload_bps().is_some() {
                 tokio::select! {
-                    _ = tx.closed() => {
-                        continue;
-                    }
-                    res = session.ratelimits.prepare_for_upload(NonZeroU32::new(ci.size).unwrap()) => {
-                        res?;
-                    }
+                    _ = tx.closed() => continue,
+                    res = wait_for_quota(&tx, self.ratelimits.prepare_for_upload(size)) => res?,
+                }
+            }
+            if let Some(session) = self.shared.session.upgrade()
+                && session.ratelimits.get_upload_bps().is_some()
+            {
+                tokio::select! {
+                    _ = tx.closed() => continue,
+                    res = wait_for_quota(&tx, session.ratelimits.prepare_for_upload(size)) => res?,
                 }
             }
             let _ = tx.send(WriterRequest::ReadChunkRequest(ci));
@@ -1716,16 +1731,15 @@ impl PeerHandler {
 
                 aframe!(self.wait_for_request_slot()).await;
 
-                self.state
-                    .ratelimits
-                    .prepare_for_download(NonZeroU32::new(request.length).unwrap())
-                    .await?;
-
-                if let Some(session) = self.state.torrent().session.upgrade() {
-                    session
-                        .ratelimits
-                        .prepare_for_download(NonZeroU32::new(request.length).unwrap())
+                let size = NonZeroU32::new(request.length).unwrap();
+                if self.state.ratelimits.get_download_bps().is_some() {
+                    wait_for_quota(&self.tx, self.state.ratelimits.prepare_for_download(size))
                         .await?;
+                }
+                if let Some(session) = self.state.torrent().session.upgrade()
+                    && session.ratelimits.get_download_bps().is_some()
+                {
+                    wait_for_quota(&self.tx, session.ratelimits.prepare_for_download(size)).await?;
                 }
 
                 aframe!(self.wait_for_request_slot()).await;

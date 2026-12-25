@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 #[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitsConfig {
@@ -15,6 +16,7 @@ pub struct LimitsConfig {
 struct Limit {
     limiter: ArcSwapOption<RateLimiter>,
     current_bps: std::sync::atomic::AtomicU32,
+    changed: Notify,
 }
 
 impl Limit {
@@ -32,28 +34,41 @@ impl Limit {
         Self {
             limiter: ArcSwapOption::new(Self::new_inner(bps)),
             current_bps: AtomicU32::new(bps.map(|v| v.get()).unwrap_or(0)),
+            changed: Notify::new(),
         }
     }
 
     async fn acquire(&self, size: NonZeroU32) -> crate::Result<()> {
-        let lim = self.limiter.load().clone();
-        if let Some(rl) = lim.as_ref() {
-            rl.until_n_ready(size).await?;
+        loop {
+            // Subscribe before looking up the bucket. A pending request must
+            // not keep waiting on a limit that the user has just removed.
+            let changed = self.changed.notified();
+            let Some(rl) = self.limiter.load_full() else {
+                return Ok(());
+            };
+            tokio::select! {
+                biased;
+                ready = rl.until_n_ready(size) => return Ok(ready?),
+                _ = changed => continue,
+            }
         }
-        Ok(())
     }
 
     fn set(&self, limit: Option<NonZeroU32>) {
         use std::sync::atomic::Ordering;
+        if self.get() == limit {
+            return;
+        }
         let new = Self::new_inner(limit);
         self.limiter.swap(new);
         self.current_bps
-            .store(limit.map(|v| v.get()).unwrap_or(0), Ordering::Relaxed);
+            .store(limit.map(|v| v.get()).unwrap_or(0), Ordering::Release);
+        self.changed.notify_waiters();
     }
 
     fn get(&self) -> Option<NonZeroU32> {
         use std::sync::atomic::Ordering;
-        NonZeroU32::new(self.current_bps.load(Ordering::Relaxed))
+        NonZeroU32::new(self.current_bps.load(Ordering::Acquire))
     }
 }
 

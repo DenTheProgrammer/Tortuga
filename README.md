@@ -64,6 +64,10 @@ cargo run -p tortuga-core --bin tortuga-server -- --ui-dir ui/dist --port 8080
 # open the printed http://127.0.0.1:8080/#token=... URL
 ```
 
+For benchmarks with local peers, add `--loopback-listeners`. This binds the peer and UDP tracker
+sockets to 127.0.0.1 and turns off DHT, local discovery and port forwarding for that run.
+The server can still make outgoing connections.
+
 Tests:
 
 ```sh

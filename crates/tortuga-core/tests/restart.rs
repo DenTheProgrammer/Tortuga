@@ -89,7 +89,9 @@ async fn resume_and_missing_files() {
     // Seeder uploads slowly so the leecher can be stopped half-way.
     settings(&root.join("a"), &root.join("a-dl"), 400);
     settings(&root.join("b"), &root.join("b-dl"), 0);
-    let a = Engine::new(root.join("a")).await.unwrap();
+    let a = Engine::new_with_loopback_listeners(root.join("a"), None)
+        .await
+        .unwrap();
     let created = tortuga_core::create::create(
         &a,
         tortuga_core::create::CreateRequest {
@@ -109,7 +111,9 @@ async fn resume_and_missing_files() {
     let peer = format!("127.0.0.1:{}", a.state().session.listen_port.unwrap());
 
     // 1. Download part of it, then "close the app".
-    let b = Engine::new(root.join("b")).await.unwrap();
+    let b = Engine::new_with_loopback_listeners(root.join("b"), None)
+        .await
+        .unwrap();
     b.add(AddRequest {
         torrent_base64: Some(created.torrent_base64.clone()),
         peers: Some(vec![peer.clone()]),
@@ -129,7 +133,9 @@ async fn resume_and_missing_files() {
 
     // 2. Restart: progress is kept and the startup check is quick.
     let started = Instant::now();
-    let b = Engine::new(root.join("b")).await.unwrap();
+    let b = Engine::new_with_loopback_listeners(root.join("b"), None)
+        .await
+        .unwrap();
     wait(&b, &id, 20, "resume after restart", |t| {
         !matches!(t.state, TorrentState::Checking) && t.done > 0
     })
@@ -158,7 +164,9 @@ async fn resume_and_missing_files() {
 
     // 3. A watched episode was deleted while the app was closed.
     std::fs::remove_file(out.join("Show.S01E01.mkv")).unwrap();
-    let b = Engine::new(root.join("b")).await.unwrap();
+    let b = Engine::new_with_loopback_listeners(root.join("b"), None)
+        .await
+        .unwrap();
     let mut events = b.subscribe();
     // The piece shared by E01 and E02 has to be fetched again.
     reconnect(&b, &id, &peer).await;
@@ -202,7 +210,9 @@ async fn resume_and_missing_files() {
 
     // 4. The whole folder was deleted: torrent waits paused; Start re-downloads it.
     std::fs::remove_dir_all(&out).unwrap();
-    let b = Engine::new(root.join("b")).await.unwrap();
+    let b = Engine::new_with_loopback_listeners(root.join("b"), None)
+        .await
+        .unwrap();
     wait(&b, &id, 20, "paused after folder deletion", |t| {
         t.user_paused && t.done == 0
     })

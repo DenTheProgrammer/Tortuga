@@ -308,3 +308,90 @@ async fn sub_block_limits_and_bursty_speed() {
     client.shutdown().await;
     seed.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_for_a_block_keeps_the_peer_alive_and_removing_the_limit_wakes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (client, id, data) = single_piece(tmp.path(), 1).await;
+    let mut settings = client.settings();
+    settings.download_limit = 1;
+    client.update_settings(settings.clone()).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    common::reconnect(&client, &id, &listener.local_addr().unwrap().to_string()).await;
+    let mut peer = timeout(Duration::from_secs(5), connect(&listener))
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(26), async {
+        let first = request(&mut peer).await;
+        assert_eq!(first, 0);
+        let start = tokio::time::Instant::now();
+        send_block(&mut peer, first, &data).await;
+        // At 1 KiB/s a 16 KiB block takes longer than the 10s read timeout.
+        // A keepalive must reach the remote while the local client waits.
+        let keepalive = timeout(Duration::from_secs(9), peer.read_u32())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(keepalive, 0);
+        let second = request(&mut peer).await;
+        assert_eq!(second, BLOCK);
+        assert!(start.elapsed() >= Duration::from_secs(15));
+        send_block(&mut peer, second, &data).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        settings.download_limit = 0;
+        client.update_settings(settings).await.unwrap();
+        timeout(Duration::from_secs(4), async {
+            for index in 2..8 {
+                let next = request(&mut peer).await;
+                assert_eq!(next, index * BLOCK);
+                send_block(&mut peer, next, &data).await;
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    common::wait(&client, &id, 5, "complete after removing limit", |t| {
+        t.state == TorrentState::Seeding
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(tmp.path().join("out/test.bin")).unwrap(),
+        data
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_upload_does_not_time_out_either_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("slow-upload.bin");
+    let data = common::data(2 * BLOCK, 42);
+    std::fs::write(&file, &data).unwrap();
+    let seed = common::engine(tmp.path(), "seed", 1).await;
+    let (torrent, peer) = common::seed(&seed, &file, (2 * BLOCK) as u32).await;
+    let client = common::engine(tmp.path(), "client", 0).await;
+    let id = client
+        .add(AddRequest {
+            torrent_base64: Some(torrent.torrent_base64),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    let start = tokio::time::Instant::now();
+    common::reconnect(&client, &id, &peer).await;
+    common::wait(&client, &id, 24, "slow upload", |t| {
+        t.state == TorrentState::Seeding
+    })
+    .await;
+    assert!(start.elapsed() >= Duration::from_secs(15));
+    assert_eq!(
+        std::fs::read(tmp.path().join("client-dl/slow-upload.bin")).unwrap(),
+        data
+    );
+    client.shutdown().await;
+    seed.shutdown().await;
+}

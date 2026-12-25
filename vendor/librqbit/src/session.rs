@@ -788,9 +788,16 @@ impl Session {
                 None
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
-                .await
-                .context("error creating UDP tracker client")?;
+            // Keep local peer tests off external interfaces, including the
+            // UDP socket created even when the torrent has no trackers.
+            let udp_tracker_client = if let Some(l) = &listen_result
+                && l.addr.ip().is_loopback()
+            {
+                UdpTrackerClient::new_bound(token.clone(), bind_device.as_ref(), l.addr.ip()).await
+            } else {
+                UdpTrackerClient::new(token.clone(), bind_device.as_ref()).await
+            }
+            .context("error creating UDP tracker client")?;
 
             let lsd = {
                 if opts.disable_local_service_discovery {

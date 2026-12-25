@@ -38,7 +38,13 @@ pub async fn engine(root: &Path, name: &str, upload_limit: u32) -> Arc<Engine> {
     if !dir.join("settings.json").exists() {
         write_settings(&dir, &root.join(format!("{name}-dl")), upload_limit);
     }
-    Engine::new(dir).await.unwrap()
+    let engine = Engine::new_with_loopback_listeners(dir, None)
+        .await
+        .unwrap();
+    let addr = engine.session().unwrap().listen_addr().unwrap();
+    assert!(addr.ip().is_loopback());
+    assert_eq!(engine.state().session.listen_port, Some(addr.port()));
+    engine
 }
 
 pub fn data(n: usize, seed: u8) -> Vec<u8> {

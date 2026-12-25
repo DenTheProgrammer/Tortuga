@@ -269,7 +269,15 @@ impl UdpTrackerClient {
         cancel_token: CancellationToken,
         bind_device: Option<&BindDevice>,
     ) -> anyhow::Result<Self> {
-        let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        Self::new_bound(cancel_token, bind_device, Ipv6Addr::UNSPECIFIED.into()).await
+    }
+
+    pub async fn new_bound(
+        cancel_token: CancellationToken,
+        bind_device: Option<&BindDevice>,
+        ip: IpAddr,
+    ) -> anyhow::Result<Self> {
+        let addr = SocketAddr::new(ip, 0);
         let sock = UdpSocket::bind_udp(
             addr,
             librqbit_dualstack_sockets::BindOpts {

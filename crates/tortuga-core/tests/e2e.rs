@@ -69,8 +69,12 @@ async fn seed_download_priorities_and_stream() {
 
     write_settings(&root.join("a"), &root.join("a-dl"));
     write_settings(&root.join("b"), &root.join("b-dl"));
-    let a = Engine::new(root.join("a")).await.unwrap();
-    let b = Engine::new(root.join("b")).await.unwrap();
+    let a = Engine::new_with_loopback_listeners(root.join("a"), None)
+        .await
+        .unwrap();
+    let b = Engine::new_with_loopback_listeners(root.join("b"), None)
+        .await
+        .unwrap();
 
     let created = tortuga_core::create::create(
         &a,
