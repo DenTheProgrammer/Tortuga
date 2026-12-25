@@ -207,16 +207,22 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         &self,
         outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
         have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
+        probe_timeout: Option<Duration>,
     ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        let rwtimeout = self
+        // A successful TCP connect doesn't guarantee that the other end
+        // will answer a BitTorrent handshake. Limit both phases of a probe,
+        // but never shorten I/O timeouts for an established peer.
+        let handshake_timeout = self
             .options
             .read_write_timeout
+            .or(probe_timeout)
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let connect_timeout = self
             .options
             .connect_timeout
+            .or(probe_timeout)
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
@@ -237,7 +243,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             self.handler.on_connected(now.elapsed());
             with_timeout(
                 "writing",
-                rwtimeout,
+                handshake_timeout,
                 write
                     .write_all(handshake_bytes)
                     .map_err(Error::WriteHandshake),
@@ -252,7 +258,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 self.handler.on_connected(now.elapsed());
                 let encrypted = with_timeout(
                     "encryption handshake",
-                    rwtimeout,
+                    handshake_timeout,
                     crate::mse::initiate(
                         read,
                         write,
@@ -282,7 +288,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         async move {
             let mut read_buf = ReadBuf::new();
-            let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
+            let h = read_buf
+                .read_handshake(&mut read, handshake_timeout)
+                .await?;
             let handshake_supports_extended = h.supports_extended();
             trace!(
                 peer_id=?h.peer_id,
@@ -384,9 +392,13 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             trace!("sent unchoke");
 
             let mut broadcast_closed = false;
+            let mut pending = None;
 
             loop {
                 let req = loop {
+                    if let Some(req) = pending.take() {
+                        break req;
+                    }
                     break tokio::select! {
                         r = have_broadcast.recv(), if !broadcast_closed => match r {
                             Ok(id) => {
@@ -427,6 +439,27 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 };
 
                 let len = match req {
+                    WriterRequest::Message(msg @ (Message::Request(_) | Message::Cancel(_))) => {
+                        // Fill a window with one write per burst instead of a
+                        // separate yield and socket write per 17-byte message.
+                        // Never wait for a batch, or reorder other messages.
+                        let mut len = msg.serialize(&mut *write_buf, ext_msg_ids)?;
+                        for _ in 1..64 {
+                            match outgoing_chan.try_recv() {
+                                Ok(WriterRequest::Message(
+                                    next @ (Message::Request(_) | Message::Cancel(_)),
+                                )) => {
+                                    len += next.serialize(&mut write_buf[len..], ext_msg_ids)?;
+                                }
+                                Ok(other) => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        len
+                    }
                     WriterRequest::Message(msg) => msg.serialize(&mut *write_buf, ext_msg_ids)?,
                     WriterRequest::UtMetadata(utm) => {
                         Message::Extended(ExtendedMessage::UtMetadata(utm.as_borrowed()))

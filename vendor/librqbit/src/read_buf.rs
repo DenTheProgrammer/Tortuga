@@ -54,19 +54,29 @@ impl ReadBuf {
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
     ) -> Result<Handshake> {
-        self.len = with_timeout(
-            "reading",
-            timeout,
-            conn.read(&mut *self.buf).map_err(Error::ReadHandshake),
-        )
-        .await?;
-        if self.len == 0 {
-            return Err(Error::PeerDisconnectedReadingHandshake);
-        }
-        let (h, size) =
-            Handshake::deserialize(&self.buf[..self.len]).map_err(Error::DeserializeHandshake)?;
-        self.advance(size);
-        Ok(h)
+        // TCP may split the handshake or coalesce its tail with the
+        // bitfield. Keep any following messages and use one deadline.
+        with_timeout("reading", timeout, async {
+            loop {
+                let n = conn
+                    .read(&mut self.buf[self.len..])
+                    .await
+                    .map_err(Error::ReadHandshake)?;
+                if n == 0 {
+                    return Err(Error::PeerDisconnectedReadingHandshake);
+                }
+                self.len += n;
+                match Handshake::deserialize(&self.buf[..self.len]) {
+                    Ok((handshake, size)) => {
+                        self.advance(size);
+                        return Ok(handshake);
+                    }
+                    Err(MessageDeserializeError::NotEnoughData(..)) => continue,
+                    Err(err) => return Err(Error::DeserializeHandshake(err)),
+                }
+            }
+        })
+        .await
     }
 
     fn is_contiguous(&self) -> bool {
@@ -221,6 +231,24 @@ mod tests {
     };
 
     use super::{BUFLEN, ReadBuf};
+
+    #[tokio::test]
+    async fn fragmented_handshake_preserves_the_next_message() {
+        use crate::vectored_traits::AsyncReadVectoredIntoCompat;
+        use tokio::io::AsyncReadExt;
+
+        let header = &b"\x13BitTorrent protocol"[..];
+        // A separate read for the remaining 48 bytes and a keepalive.
+        let stream = header.chain(&[0u8; 52][..]);
+        let mut reader: BoxAsyncReadVectored = Box::new(stream.into_vectored_compat());
+        let mut read_buf = ReadBuf::new();
+        let timeout = Duration::from_secs(1);
+        read_buf.read_handshake(&mut reader, timeout).await.unwrap();
+        assert!(matches!(
+            read_buf.read_message(&mut reader, timeout).await,
+            Ok(Message::KeepAlive)
+        ));
+    }
 
     #[test]
     fn test_ringbuf_ranges() {

@@ -29,6 +29,8 @@ use crate::{
 pub struct InflightPiece {
     pub peer: PeerHandle,
     pub started: Instant,
+    last_progress: Instant,
+    pub(crate) reused_blocks: bool,
 }
 
 /// Result of attempting to acquire a piece.
@@ -117,7 +119,8 @@ impl PieceTracker {
     /// 1. Try to steal a priority (streamed) piece from a peer that's 10x slower
     /// 2. Try to reserve a piece from the queue (priority pieces first), but
     ///    first steal from a 3x slower peer a piece of an earlier stage
-    /// 3. Try to steal any piece from a peer that's 3x slower
+    /// 3. Try to steal a slow piece, with an earlier handoff for idle peers
+    ///    at the very end or after 3 seconds without progress.
     ///
     /// Non-priority pieces are only stolen once nothing is left to reserve in
     /// their stage (endgame). Stealing earlier doesn't speed anything up while
@@ -155,42 +158,58 @@ impl PieceTracker {
 
         // Then check naturally ordered queued pieces
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
-            .chunks
-            .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
+        // Don't copy the entire remaining queue under the torrent write lock
+        // on every reservation. Most seeds can serve the first piece.
+        let (first, available) = {
+            let mut queued = self
+                .chunks
+                .iter_queued_pieces(req.file_priorities, req.file_infos);
+            let first = queued.next();
+            let available = first
+                .into_iter()
+                .chain(queued)
+                .find(|p| (req.peer_has_piece)(*p));
+            (first, available)
+        };
 
         // Stages before the first queued piece have only in-flight pieces left.
         let stage = |p: ValidPieceIndex| req.file_priorities.stage(p.get());
-        if let Some(front) = queued.first().and_then(|p| stage(*p))
-            && let Some(result) =
-                self.try_steal(&req, 3.0, |p| stage(p).is_some_and(|s| s < front))
+        if let Some(front) = first.and_then(stage)
+            && let Some(result) = self.try_steal(&req, 3.0, |p| stage(p).is_some_and(|s| s < front))
         {
             return result;
         }
 
-        for piece in queued {
-            if (req.peer_has_piece)(piece) {
-                return self.reserve_piece(piece, req.peer);
-            }
+        if let Some(piece) = available {
+            return self.reserve_piece(piece, req.peer);
         }
 
-        // 3. Endgame: steal from a moderately slow peer.
-        if let Some(result) = self.try_steal(&req, 3.0, |_| true) {
+        // 3. When the whole queue is empty and this peer is idle, there's
+        // no throughput to lose by putting it to work sooner on the tail.
+        let idle_at_end = first.is_none() && !self.owns_pieces(req.peer);
+        let threshold = if idle_at_end { 1.5 } else { 3.0 };
+        if let Some(result) = self.try_steal(&req, threshold, |_| true) {
             return result;
         }
 
         AcquireResult::NoneAvailable
     }
 
+    fn owns_pieces(&self, peer: PeerHandle) -> bool {
+        self.inflight.values().any(|info| info.peer == peer)
+    }
+
     /// Reserve a piece: remove from queue, add to inflight.
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
         self.chunks.reserve_needed_piece(piece);
+        let now = Instant::now();
         self.inflight.insert(
             piece,
             InflightPiece {
                 peer,
-                started: Instant::now(),
+                started: now,
+                last_progress: now,
+                reused_blocks: self.chunks.has_downloaded_chunks(piece),
             },
         );
         AcquireResult::Reserved(piece)
@@ -208,19 +227,30 @@ impl PieceTracker {
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
-        let my_avg = req.peer_avg_time?;
-        let min_elapsed = Duration::from_secs_f64(my_avg.as_secs_f64() * threshold);
+        let min_elapsed = req.peer_avg_time.map(|avg| {
+            // A nearly finished stolen piece can bring the average down
+            // to milliseconds. Allow time for at least a round trip.
+            avg.mul_f64(threshold).max(Duration::from_millis(500))
+        });
+        // A spare peer may not have finished a piece yet. In particular,
+        // on a one-piece torrent nobody has an average. Don't strand the
+        // entire download behind a silent peer still sending keepalives.
+        let idle = !self.owns_pieces(req.peer);
+        let now = Instant::now();
 
         // Find the slowest piece from another peer that exceeds threshold
         // and that the stealing peer actually has (can download)
-        let (piece, old_peer, _) = self
+        let (&piece, old) = self
             .inflight
             .iter()
             .filter(|(_, info)| info.peer != req.peer)
             .filter(|(p, _)| (req.peer_has_piece)(**p) && eligible(**p))
-            .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
-            .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
-            .max_by_key(|(_, _, elapsed)| *elapsed)?;
+            .filter(|(_, info)| {
+                min_elapsed.is_some_and(|min| now.duration_since(info.started) >= min)
+                    || (idle && now.duration_since(info.last_progress) >= Duration::from_secs(3))
+            })
+            .min_by_key(|(_, info)| info.last_progress)?;
+        let old_peer = old.peer;
 
         // Check can_steal (e.g., per_piece_lock)
         if !(req.can_steal)(piece) {
@@ -230,7 +260,9 @@ impl PieceTracker {
         // Update ownership (piece stays in inflight, just changes owner)
         let info = self.inflight.get_mut(&piece)?;
         info.peer = req.peer;
-        info.started = Instant::now();
+        info.started = now;
+        info.last_progress = now;
+        info.reused_blocks = self.chunks.has_downloaded_chunks(piece);
 
         Some(AcquireResult::Stolen {
             piece,
@@ -242,12 +274,11 @@ impl PieceTracker {
 
     /// Remove piece from inflight tracking (e.g., after all chunks received).
     ///
-    /// Returns download duration if piece was in-flight.
+    /// Returns the last assignment, including whether it reused earlier blocks.
     /// Note: Does NOT mark the piece as downloaded - caller should do hash check
     /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
-    pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
-        let inflight = self.inflight.remove(&piece)?;
-        Some(inflight.started.elapsed())
+    pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<InflightPiece> {
+        self.inflight.remove(&piece)
     }
 
     /// Mark piece as downloaded after successful hash verification.
@@ -260,7 +291,7 @@ impl PieceTracker {
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
-    /// Release all pieces owned by a peer (on peer death).
+    /// Release all pieces owned by a peer on choke or disconnect.
     ///
     /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
     /// Returns the number of pieces released.
@@ -276,7 +307,7 @@ impl PieceTracker {
         let count = pieces_to_release.len();
         for piece in pieces_to_release {
             self.inflight.remove(&piece);
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            self.chunks.requeue_partial(piece);
         }
         count
     }
@@ -307,7 +338,13 @@ impl PieceTracker {
         &mut self,
         piece: &Piece<ByteBuf<'_>>,
     ) -> Option<ChunkMarkingResult> {
-        self.chunks.mark_chunk_downloaded(piece)
+        let result = self.chunks.mark_chunk_downloaded(piece)?;
+        if let Some(index) = self.chunks.get_lengths().validate_piece_index(piece.index)
+            && let Some(owner) = self.inflight.get_mut(&index)
+        {
+            owner.last_progress = Instant::now();
+        }
+        Some(result)
     }
 
     /// Update which files are selected for download.
@@ -805,11 +842,12 @@ mod tests {
             _ => panic!("Expected Reserved"),
         };
 
-        // Sleep briefly so pieces become stealable
-        std::thread::sleep(Duration::from_millis(5));
+        for info in tracker.inflight.values_mut() {
+            info.started -= Duration::from_secs(1);
+        }
 
         // Peer B tries to acquire with:
-        // - Very short avg_time (1ms) so 3x threshold = 3ms < 5ms elapsed
+        // - Short avg_time (1ms) so the minimum 500ms threshold applies
         // - peer_has_piece returns true ONLY for piece 4, NOT piece 0
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer_b,
@@ -853,6 +891,43 @@ mod tests {
     }
 
     #[test]
+    fn idle_peer_takes_over_the_tail_but_does_not_immediately_lose_it() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(5));
+        for _ in 0..5 {
+            assert!(matches!(
+                acquire(&mut tracker, peer(1), None, &[]),
+                AcquireResult::Reserved(_)
+            ));
+        }
+        let held = *tracker.inflight.keys().next().unwrap();
+        tracker.inflight.get_mut(&held).unwrap().started -= Duration::from_secs(2);
+        let avg = Some(Duration::from_secs(1));
+        assert!(matches!(acquire(&mut tracker, peer(2), avg, &[]),
+            AcquireResult::Stolen { piece, .. } if piece == held));
+        assert!(matches!(
+            acquire(&mut tracker, peer(3), Some(Duration::ZERO), &[]),
+            AcquireResult::NoneAvailable
+        ));
+    }
+
+    #[test]
+    fn an_active_owner_keeps_the_piece_when_a_new_peer_has_no_history() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(5));
+        for _ in 0..5 {
+            acquire(&mut tracker, peer(1), None, &[]);
+        }
+        let held = *tracker.inflight.keys().next().unwrap();
+        tracker.inflight.get_mut(&held).unwrap().started -= Duration::from_secs(15);
+        assert!(matches!(
+            acquire(&mut tracker, peer(2), None, &[]),
+            AcquireResult::NoneAvailable
+        ));
+        tracker.inflight.get_mut(&held).unwrap().last_progress -= Duration::from_secs(4);
+        assert!(matches!(acquire(&mut tracker, peer(2), None, &[]),
+            AcquireResult::Stolen { piece, .. } if piece == held));
+    }
+
+    #[test]
     fn test_no_steal_while_pieces_are_queued() {
         let mut tracker = PieceTracker::new(make_test_chunk_tracker(5));
         let slow = peer(1);
@@ -861,7 +936,7 @@ mod tests {
         let AcquireResult::Reserved(held) = acquire(&mut tracker, slow, None, &[]) else {
             panic!("expected Reserved");
         };
-        std::thread::sleep(Duration::from_millis(20));
+        tracker.inflight.get_mut(&held).unwrap().started -= Duration::from_secs(1);
 
         // The slow peer's piece is far past any threshold, but fresh pieces
         // are still queued, so the fast peer takes one of those instead.
@@ -879,7 +954,7 @@ mod tests {
         let file_priorities = make_default_file_priorities(&file_infos);
         let slow = peer(1);
         let fast = peer(2);
-        let mut acquire = |tracker: &mut PieceTracker, peer, avg| {
+        let acquire = |tracker: &mut PieceTracker, peer, avg| {
             tracker.acquire_piece(AcquireRequest {
                 peer,
                 peer_avg_time: avg,
@@ -898,7 +973,9 @@ mod tests {
             };
             assert!(p.get() < 2);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        for info in tracker.inflight.values_mut() {
+            info.started -= Duration::from_secs(1);
+        }
 
         // The second file still has queued pieces, but the first file would
         // otherwise never finish, so its tail is taken over.
@@ -920,7 +997,7 @@ mod tests {
         let AcquireResult::Reserved(held) = acquire(&mut tracker, slow, None, &[]) else {
             panic!("expected Reserved");
         };
-        std::thread::sleep(Duration::from_millis(20));
+        tracker.inflight.get_mut(&held).unwrap().started -= Duration::from_secs(1);
 
         // A stream needs this piece now, so it's taken over despite the queue.
         match acquire(&mut tracker, fast, Some(Duration::from_millis(1)), &[held]) {

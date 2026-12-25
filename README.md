@@ -10,6 +10,8 @@ A lightweight desktop torrent client for Windows, built with Tauri and Rust
   while it downloads, or copy the stream link. The pieces the player needs are downloaded first,
   including after seeking.
 - **Per-file priorities.** High, Normal, Low or Don't download.
+- **Transfer rates.** See download and upload speeds averaged over five seconds, down to individual
+  bytes per second. Hover over the graph to inspect the last 1, 5 or 10 minutes.
 - **Download in order.** Select episodes and download them first, one after another. This turns on
   automatically for torrents with two or more videos.
 - **VPN bypass.** Torrent traffic can go around a VPN (split tunnel). In Auto mode it starts like the

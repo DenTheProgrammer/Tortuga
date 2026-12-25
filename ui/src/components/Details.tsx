@@ -54,7 +54,8 @@ export function Details({
   const { t } = useT();
   const toast = useToast();
   const [tab, setTab] = useState<Tab>("files");
-  const details = usePoll(id ? () => api.details(id) : null, 1500, [id]);
+  const detailsId = tab === "speed" ? null : id;
+  const details = usePoll(detailsId ? () => api.details(detailsId) : null, 1500, [detailsId]);
 
   const setPriority = async (indices: number[], p: FilePriority) => {
     if (!id) return;
@@ -157,7 +158,7 @@ function PieceBar({ id }: { id: string }) {
 function General({ d }: { d: TorrentDetails }) {
   const { t, lang } = useT();
   const s = d.summary;
-  const rate = (bps: number) => fmt.speed(bps, lang) || `${fmt.bytes(0, lang)}/${lang === "ru" ? "с" : "s"}`;
+  const rate = (bps: number) => fmt.speed(bps, lang);
   const transferRows: [string, string][] = [
     [t("status"), t(`st_${s.state}`)],
     [t("activeTime"), d.transfer.active_ms ? fmt.duration(d.transfer.active_ms / 1000, lang) : lang === "ru" ? "0 с" : "0s"],
@@ -268,37 +269,71 @@ function Trackers({ d }: { d: TorrentDetails }) {
 
 function SpeedGraph() {
   const { t, lang } = useT();
-  const hist = usePoll(() => api.speed(), 2000, []);
-  const data = hist.data ?? [];
+  const hist = usePoll(() => api.speed(), 1000, []);
+  const [range, setRange] = useState(600);
+  const [cursor, setCursor] = useState<number | null>(null);
+  const history = hist.data ?? [];
+  const last = history[history.length - 1];
+  const cutoff = (last?.[0] ?? 0) - range;
+  const data = history.filter(([time]) => time > cutoff);
+  const point = cursor == null ? null : data[cursor];
   const W = 600;
   const H = 150;
-  const max = Math.max(64 * 1024, ...data.map(([, d, u]) => Math.max(d, u)));
+  const max = Math.max(0, ...data.map(([, d, u]) => Math.max(d, u)));
+  const x = (i: number) => (i / Math.max(1, data.length - 1)) * W;
   const line = (idx: 1 | 2) =>
     data
-      .map((p, i) => `${(i / Math.max(1, data.length - 1)) * W},${H - (p[idx] / max) * (H - 8)}`)
+      .map((p, i) => `${x(i)},${H - (p[idx] / Math.max(1, max)) * (H - 8)}`)
       .join(" ");
-  const last = data[data.length - 1];
   return (
     <div className="graph">
-      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
-        {[0.25, 0.5, 0.75].map((f) => (
-          <line key={f} x1={0} x2={W} y1={H * f} y2={H * f} stroke="var(--line)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
-        ))}
-        <polyline points={line(1)} fill="none" stroke="var(--blue)" strokeWidth={2} vectorEffect="non-scaling-stroke" />
-        <polyline points={line(2)} fill="none" stroke="var(--green)" strokeWidth={2} vectorEffect="non-scaling-stroke" />
-      </svg>
+      <div
+        className="graph-plot"
+        onPointerLeave={() => setCursor(null)}
+        onPointerMove={(e) => {
+          if (!data.length) return;
+          const box = e.currentTarget.getBoundingClientRect();
+          const pos = Math.max(0, Math.min(1, (e.clientX - box.left) / box.width));
+          setCursor(Math.round(pos * (data.length - 1)));
+        }}
+      >
+        <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-label={t("speedWindow")}>
+          {[0.25, 0.5, 0.75].map((f) => (
+            <line key={f} x1={0} x2={W} y1={H * f} y2={H * f} stroke="var(--line)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+          ))}
+          <polyline points={line(1)} fill="none" stroke="var(--blue)" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+          <polyline points={line(2)} fill="none" stroke="var(--green)" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+          {cursor != null && point && (
+            <line x1={x(cursor)} x2={x(cursor)} y2={H} stroke="var(--text-dim)" vectorEffect="non-scaling-stroke" />
+          )}
+        </svg>
+        {cursor != null && point && (
+          <div className="graph-tip" style={{ left: `${x(cursor) / W * 100}%`, transform: x(cursor) > W / 2 ? "translateX(calc(-100% - 8px))" : "translateX(8px)" }}>
+            {new Date(point[0] * 1000).toLocaleTimeString(lang, { hour12: false })}
+            <div style={{ color: "var(--blue)" }}>↓ {fmt.speed(point[1], lang)}</div>
+            <div style={{ color: "var(--green)" }}>↑ {fmt.speed(point[2], lang)}</div>
+          </div>
+        )}
+      </div>
       <div className="legend">
         <span>
           <i style={{ background: "var(--blue)" }} />
-          {t("down")}: {fmt.speed(last?.[1] ?? 0, lang) || "0"}
+          {t("down")}: {fmt.speed(last?.[1] ?? 0, lang)}
         </span>
         <span>
           <i style={{ background: "var(--green)" }} />
-          {t("up")}: {fmt.speed(last?.[2] ?? 0, lang) || "0"}
+          {t("up")}: {fmt.speed(last?.[2] ?? 0, lang)}
         </span>
-        <span className="faint" style={{ marginLeft: "auto" }}>
+        <span className="dim">
           max {fmt.speed(max, lang)}
         </span>
+        <div className="graph-range">
+          {[60, 300, 600].map((seconds) => (
+            <button key={seconds} aria-pressed={range === seconds} onClick={() => setRange(seconds)}>
+              {fmt.duration(seconds, lang)}
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );

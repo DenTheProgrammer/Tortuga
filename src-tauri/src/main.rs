@@ -138,13 +138,21 @@ fn tr(lang: &str, ru: &'static str, en: &'static str) -> &'static str {
     if lang == "ru" { ru } else { en }
 }
 
-fn fmt_speed(bps: u64) -> String {
+fn fmt_speed(bps: u64, lang: &str) -> String {
     let kib = bps as f64 / 1024.0;
-    if kib >= 1024.0 {
-        format!("{:.1} MB/s", kib / 1024.0)
+    let (value, unit) = if kib >= 1024.0 {
+        (format!("{:.1}", kib / 1024.0), tr(lang, "МБ/с", "MB/s"))
+    } else if bps >= 1024 {
+        (format!("{kib:.1}"), tr(lang, "КБ/с", "KB/s"))
     } else {
-        format!("{kib:.0} KB/s")
-    }
+        (bps.to_string(), tr(lang, "Б/с", "B/s"))
+    };
+    let value = if lang == "ru" {
+        value.replace('.', ",")
+    } else {
+        value
+    };
+    format!("{value} {unit}")
 }
 
 fn setup_tray(app: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
@@ -237,11 +245,12 @@ fn setup_tray(app: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
                 .iter()
                 .filter(|t| t.down_speed > 0 || t.up_speed > 0)
                 .count();
+            let lang = e.settings().language;
             let tip = format!(
                 "Tortuga\n↓ {}  ↑ {}\n{}: {active}",
-                fmt_speed(st.session.down_speed),
-                fmt_speed(st.session.up_speed),
-                tr(&e.settings().language, "Активных", "Active"),
+                fmt_speed(st.session.down_speed, &lang),
+                fmt_speed(st.session.up_speed, &lang),
+                tr(&lang, "Активных", "Active"),
             );
             let _ = tray.set_tooltip(Some(tip));
         }

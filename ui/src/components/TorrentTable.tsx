@@ -28,7 +28,7 @@ const columns: { key: SortKey; label: Parameters<ReturnType<typeof useT>["t"]>[0
   { key: "down_speed", label: "down", width: 100, min: 74, num: true },
   { key: "up_speed", label: "up", width: 100, min: 70, num: true },
   { key: "eta", label: "eta", width: 90, min: 70, num: true },
-  { key: "peers", label: "peers", width: 70, min: 50, num: true },
+  { key: "peers", label: "peers", width: 80, min: 70, num: true },
 ];
 
 const WIDTHS_KEY = "tortuga.columnWidths";
@@ -187,10 +187,10 @@ export function TorrentTable({
                   <span className="state-label">{t(`st_${tr.state}` as never)}</span>
                 </span>
               </td>
-              <td className="num">{fmt.speed(tr.down_speed, lang)}</td>
-              <td className="num dim">{fmt.speed(tr.up_speed, lang)}</td>
+              <td className="num rate" title={t("speedWindow")}>{fmt.speed(tr.down_speed, lang)}</td>
+              <td className="num rate dim" title={t("speedWindow")}>{fmt.speed(tr.up_speed, lang)}</td>
               <td className="num dim">{fmt.duration(tr.eta, lang)}</td>
-              <td className="num dim">{tr.peers || tr.peers_seen ? `${tr.peers} (${tr.peers_seen})` : ""}</td>
+              <td className="num peers dim">{tr.peers || tr.peers_seen ? `${tr.peers} (${tr.peers_seen})` : ""}</td>
             </tr>
           ))}
         </tbody>

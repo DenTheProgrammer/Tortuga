@@ -17,6 +17,8 @@ pub struct PieceTracker {
 pub struct InflightPiece {
     pub peer: PeerHandle,     // Which peer "owns" this piece
     pub started: Instant,     // When download started (for steal threshold)
+    last_progress: Instant,   // Last written block or most recent handoff
+    reused_blocks: bool,      // The new owner inherited blocks on disk
 }
 ```
 
@@ -25,7 +27,7 @@ Key methods that maintain invariants:
 - `take_inflight()` - Remove from inflight (before hash check)
 - `mark_piece_hash_ok()` - Mark as completed after hash verification
 - `mark_piece_hash_failed()` - Requeue after hash failure
-- `release_pieces_owned_by()` - Release all pieces owned by a dead peer
+- `release_pieces_owned_by()` - Release pieces when a peer chokes or disconnects
 
 ### 2. `ChunkTracker` (in `chunk_tracker.rs`)
 
@@ -54,6 +56,11 @@ Per-peer tracking of which chunks have been requested from this peer. Used for:
 - Knowing which chunks to expect from peer
 - Detecting unexpected data ("peer sent us a piece we did not ask")
 - Cleanup when peer dies
+
+The same peer lock protects the request window and outstanding requests.
+A peer starts with up to 128 requests, subject to its advertised `reqq`.
+When a peer offers a larger queue, the window tracks about 500 ms of
+delivered blocks, up to 512 requests. Unchoking resets the window.
 
 ## Piece State Invariant
 
@@ -85,14 +92,15 @@ QUEUED → IN_FLIGHT → COMPLETED
 1. `PieceTracker::acquire_piece()`:
    - Finds piece in `queue_pieces` (or steals from slow peer)
    - Calls `chunks.reserve_needed_piece(p)` → clears `queue_pieces[p] = false`
-   - Inserts into `inflight[p] = (peer, now)`
+   - Sets the owner and initializes both timestamps in `inflight[p]`
    - Returns `AcquireResult::Reserved(p)` or `AcquireResult::Stolen { piece, from_peer }`
 
 2. Chunk requesting:
-   - For each chunk in piece, insert into `inflight_requests`
+   - Skip chunks already written and wait for a request slot
+   - Recheck ownership and insert the missing chunk into `inflight_requests`
    - Send Request message to peer
 
-3. Data arrival (`on_incoming_piece`):
+3. Data arrival (`on_received_piece`):
    - Remove chunk from `inflight_requests`
    - Mark chunk complete in `chunk_status`
    - If all chunks done → verify hash
@@ -109,9 +117,9 @@ IN_FLIGHT (peer A) → IN_FLIGHT (peer B)
 ```
 
 `PieceTracker::acquire_piece()` with steal logic:
-1. Finds piece in `inflight` owned by slow peer (elapsed > threshold × avg_time)
+1. Finds an eligible slow or stalled piece with the oldest progress timestamp
 2. Updates `inflight[p].peer = self`
-3. Updates `inflight[p].started = now`
+3. Resets `started` and `last_progress` for the new owner
 4. Returns `AcquireResult::Stolen { piece, from_peer }`
 
 Caller then:
@@ -124,23 +132,23 @@ Caller then:
 
 **Note:** Stealing does NOT call `reserve_needed_piece()` because the piece is already in `inflight`, not in `queue_pieces`.
 
-### Peer Death Flow
+### Peer Disconnect and Choke
 
 ```
-IN_FLIGHT → QUEUED (for pieces owned by dead peer)
+IN_FLIGHT → QUEUED (for selected pieces owned by the peer)
 ```
 
-1. `on_peer_died()`:
-   - Takes `LivePeerState` (consumes it)
-   - Calls `PieceTracker::release_pieces_owned_by(peer_addr)`
+1. A disconnect drops the peer's request queue. A choke clears the queue
+   and leaves the connection available for a later unchoke. Both release
+   ownership through `PieceTracker::release_pieces_owned_by(peer_addr)`.
 
 2. `release_pieces_owned_by()`:
    - Removes all entries from `inflight` where `peer == dead_peer_addr`
-   - For each removed piece, calls `chunks.mark_piece_broken_if_not_have(piece)`
-   - This sets `queue_pieces[p] = true` and clears `chunk_status` for piece
+   - Calls `chunks.requeue_partial(piece)` for each removed piece
+   - Preserves written blocks so the next owner requests only missing blocks
    - Returns count of released pieces
 
-This maintains the invariant: pieces transition cleanly from IN_FLIGHT → QUEUED.
+Only verified pieces are advertised. A failed hash clears all blocks in the piece.
 
 ### Checksum Failure Flow
 
@@ -148,9 +156,12 @@ This maintains the invariant: pieces transition cleanly from IN_FLIGHT → QUEUE
 IN_FLIGHT → QUEUED
 ```
 
-1. All chunks received, hash verification fails
-2. `PieceTracker::take_inflight(piece)` → removes from `inflight`
-3. `PieceTracker::mark_piece_hash_failed(piece)` → calls `mark_piece_broken_if_not_have(piece)` → sets `queue_pieces[p] = true`
+1. Once all chunks are written, `PieceTracker::take_inflight(piece)` removes the assignment.
+2. On a failed hash, `PieceTracker::mark_piece_hash_failed(piece)` clears all
+   chunk bits and requeues the entire piece.
+3. If the assignment inherited blocks, corruption could have come from an earlier
+   peer. Keep the last peer connected for one such retry per connection.
+   A failed full retry disconnects that peer.
 
 ### Pause Flow
 
@@ -221,10 +232,18 @@ Care must be taken when modifying state transition logic to maintain this orderi
 
 ### Acquire Strategy
 
-`PieceTracker::acquire_piece()` uses a three-phase strategy:
+The requester follows these steps in `PieceTracker::acquire_piece()`.
 
-1. **Try steal (10x threshold)** - Very slow peers get pieces stolen first
-2. **Try reserve** - Check priority pieces, then queue_pieces
-3. **Try steal (3x threshold)** - Moderately slow peers as fallback
+1. Check whether a streamed piece has taken 10 times the requester's
+   average piece time. If so, try to take it over.
+2. Reserve a streamed piece or a queued piece that this peer can serve.
+   Before moving to the next stage, check for slow pieces in earlier stages.
+3. When nothing can be reserved, use 3 times the requester's average piece
+   time as the threshold for a handoff. If the requester is idle and the
+   queue is empty, use 1.5 times the average. All thresholds have a 500 ms
+   minimum.
 
-This balances fairness with efficiency - we prefer reserving new pieces but will steal from slow peers to avoid bottlenecks.
+An idle peer can also take over a piece with no progress for three seconds,
+even without a complete piece to measure its own speed. The normal selection
+order still applies. A configured rate limit can delay individual requests,
+so the requester checks for throttling before taking over.

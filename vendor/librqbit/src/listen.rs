@@ -190,6 +190,7 @@ impl Accept for TcpListener {
         ),
     )> {
         let (stream, addr) = self.accept().await.context("error accepting TCP")?;
+        let _ = stream.set_nodelay(true);
         let (read, write) = stream.into_split();
         Ok((addr, (read, write)))
     }

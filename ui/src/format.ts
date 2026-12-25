@@ -15,7 +15,6 @@ export function bytes(n: number, lang = "en"): string {
 }
 
 export function speed(n: number, lang = "en"): string {
-  if (!n) return "";
   return `${bytes(n, lang)}/${lang === "ru" ? "с" : "s"}`;
 }
 

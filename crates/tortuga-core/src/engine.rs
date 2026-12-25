@@ -1273,12 +1273,10 @@ impl Engine {
         torrents.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(a.name.cmp(&b.name)));
         let settings = self.settings();
         let session = self.session.read().clone();
-        let (down_speed, up_speed) = self
-            .speed_history
-            .lock()
-            .back()
-            .map(|(_, d, u)| (*d, *u))
-            .unwrap_or((0, 0));
+        // Match the rows from this poll, even right after a pause or resume.
+        // The graph is sampled independently and can be a tick behind.
+        let down_speed = torrents.iter().map(|t| t.down_speed).sum();
+        let up_speed = torrents.iter().map(|t| t.up_speed).sum();
         StateResponse {
             torrents,
             session: SessionInfo {

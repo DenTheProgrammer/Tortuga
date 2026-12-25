@@ -12,6 +12,16 @@ use crate::{Session, torrent_state::peers::stats::AggregatePeerStatsAtomic};
 
 pub mod snapshot;
 
+// SpeedEstimator takes a count of samples, not seconds. Keep the session
+// graph, individual torrents and ETA on the same five-second window.
+pub(crate) const SPEED_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+pub(crate) fn speed_estimator() -> SpeedEstimator {
+    SpeedEstimator::new(
+        (Duration::from_secs(5).as_millis() / SPEED_SAMPLE_INTERVAL.as_millis()) as usize,
+    )
+}
+
 gen_stats!(SessionCountersAtomic SessionCountersSnapshot, [
     fetched_bytes u64,
     uploaded_bytes u64,
@@ -32,8 +42,8 @@ impl SessionStats {
         SessionStats {
             counters: Default::default(),
             peers: Default::default(),
-            down_speed_estimator: SpeedEstimator::new(5),
-            up_speed_estimator: SpeedEstimator::new(5),
+            down_speed_estimator: speed_estimator(),
+            up_speed_estimator: speed_estimator(),
             startup_time: Instant::now(),
         }
     }
@@ -54,7 +64,8 @@ impl Session {
                 let s = Arc::downgrade(self);
 
                 async move {
-                    let mut i = tokio::time::interval(Duration::from_secs(1));
+                    let mut i = tokio::time::interval(SPEED_SAMPLE_INTERVAL);
+                    i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         i.tick().await;
                         let s = s.upgrade().context("session is dead")?;

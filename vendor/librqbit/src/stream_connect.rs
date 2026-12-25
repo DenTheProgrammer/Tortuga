@@ -210,6 +210,10 @@ impl StreamConnector {
         .await
     }
 
+    pub fn uses_proxy(&self) -> bool {
+        self.proxy_config.is_some()
+    }
+
     pub fn encryption(&self) -> EncryptionMode {
         self.encryption
     }
@@ -304,6 +308,9 @@ impl StreamConnector {
                 tcp_res = &mut tcp_connect, if tcp_err.is_none() => {
                     match tcp_res {
                         Ok(Some(stream)) => {
+                            // Small control messages (interested, requests)
+                            // shouldn't wait for a delayed ACK.
+                            let _ = stream.set_nodelay(true);
                             let (r, w) = stream.into_split();
                             return Ok((ConnectionKind::Tcp, Box::new(r), Box::new(w)));
                         },

@@ -20,7 +20,11 @@ struct Limit {
 impl Limit {
     fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
         let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
+        // A request is an indivisible block. Smaller quotas still have to
+        // admit one block or governor rejects every request immediately.
+        let block = NonZeroU32::new(librqbit_core::constants::CHUNK_SIZE).unwrap();
+        let quota = Quota::per_second(bps).allow_burst(bps.max(block));
+        Some(Arc::new(RateLimiter::direct(quota)))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {

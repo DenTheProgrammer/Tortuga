@@ -265,6 +265,15 @@ impl ChunkTracker {
         self.have.as_slice()[id.get() as usize]
     }
 
+    /// A lost connection doesn't invalidate blocks already written. They
+    /// remain private until the entire piece passes its normal hash check.
+    pub(crate) fn requeue_partial(&mut self, index: ValidPieceIndex) {
+        let id = index.get_usize();
+        if self.selected[id] && !self.is_piece_have(index) {
+            self.queue_pieces.set(id, true);
+        }
+    }
+
     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {
         if self
             .have
@@ -300,6 +309,10 @@ impl ChunkTracker {
             .get(chunk.piece_index.get() as usize)
             .map(|b| *b)
             .unwrap_or(false)
+    }
+
+    pub(crate) fn has_downloaded_chunks(&self, piece: ValidPieceIndex) -> bool {
+        self.chunk_status[self.lengths.chunk_range(piece)].any()
     }
 
     /// True if this chunk was already received and written, e.g. by the peer

@@ -643,14 +643,14 @@ export default function App() {
         </div>
 
         <div className="statusbar">
-          <span className="item" title={t("down")}>
+          <span className="item rate" title={`${t("down")} · ${t("speedWindow")}`}>
             <ArrowDown style={{ color: "var(--blue)" }} />
-            {fmt.speed(session?.down_speed ?? 0, lang) || "0"}
+            {fmt.speed(session?.down_speed ?? 0, lang)}
             {!!session?.download_limit && <span className="faint">/ {fmt.speed(session.download_limit * 1024, lang)}</span>}
           </span>
-          <span className="item" title={t("up")}>
+          <span className="item rate" title={`${t("up")} · ${t("speedWindow")}`}>
             <ArrowUp style={{ color: "var(--green)" }} />
-            {fmt.speed(session?.up_speed ?? 0, lang) || "0"}
+            {fmt.speed(session?.up_speed ?? 0, lang)}
             {!!session?.upload_limit && <span className="faint">/ {fmt.speed(session.upload_limit * 1024, lang)}</span>}
           </span>
           <div className="spacer" />

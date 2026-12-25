@@ -1,8 +1,10 @@
+mod request_window;
 pub mod stats;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::Instant;
 
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
@@ -262,6 +264,11 @@ pub(crate) struct LivePeerState {
 
     // When the peer sends us data this is used to track if we asked for it.
     inflight_requests: HashSet<InflightRequest>,
+    i_am_choked: bool,
+    request_window: request_window::RequestWindow,
+    // A hash mismatch on a resumed piece may come from its former owner.
+    // Only allow one such failure per connection to avoid endless retries.
+    pub(super) allow_mixed_retry: bool,
 
     // Bounded tolerance for chunks that arrive after we cancel requests.
     // This is intentionally approximate: we track a count instead of storing every
@@ -289,6 +296,9 @@ impl LivePeerState {
             peer_interested: initial_interested,
             bitfield: BF::default(),
             inflight_requests: Default::default(),
+            i_am_choked: true,
+            request_window: Default::default(),
+            allow_mixed_retry: true,
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),
             tx,
@@ -304,8 +314,13 @@ impl LivePeerState {
         self.request_slots_changed.clone()
     }
 
-    pub fn requested_inflight_count(&self) -> usize {
-        self.inflight_requests.len()
+    pub fn can_send_request(&self) -> bool {
+        !self.i_am_choked && self.request_window.available(self.inflight_requests.len())
+    }
+
+    pub fn set_request_limit(&mut self, reqq: usize) {
+        self.request_window.set_limit(reqq);
+        self.request_slots_changed.notify_waiters();
     }
 
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
@@ -314,6 +329,7 @@ impl LivePeerState {
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
+            self.request_window.on_block(Instant::now());
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -328,6 +344,24 @@ impl LivePeerState {
         }
     }
 
+    // Without the Fast extension a choke implicitly cancels every request.
+    // Don't let abandoned requests occupy the entire window on unchoke.
+    pub fn on_choke(&mut self) {
+        self.i_am_choked = true;
+        self.late_cancelled_request_tolerance = self
+            .late_cancelled_request_tolerance
+            .saturating_add(self.inflight_requests.len() as u32);
+        self.inflight_requests.clear();
+    }
+
+    pub fn on_unchoke(&mut self) {
+        if self.i_am_choked {
+            self.i_am_choked = false;
+            self.request_window.reset();
+            self.request_slots_changed.notify_waiters();
+        }
+    }
+
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
@@ -339,7 +373,8 @@ impl LivePeerState {
                     begin: req.offset,
                     length: req.size,
                 })));
-                *late_cancelled_request_tolerance += 1;
+                *late_cancelled_request_tolerance =
+                    late_cancelled_request_tolerance.saturating_add(1);
                 false
             } else {
                 true
